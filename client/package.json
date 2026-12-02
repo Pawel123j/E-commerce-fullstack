@@ -14,7 +14,7 @@
     "axios": "^1.8.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-router-dom": "^7.2.0"
+    "react-router-dom": "^7.18.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.2",
