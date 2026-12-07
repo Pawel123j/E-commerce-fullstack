@@ -80,6 +80,11 @@ jobs:
       - name: Kontrola typów
         run: npm run typecheck
 
+      - name: Testy komponentów
+        # Prawdziwe providery React i Axios z kontrolowanym storage/HTTP,
+        # w tym ponowienie checkoutu z tym samym Idempotency-Key.
+        run: npm test
+
       - name: Audyt zależności
         run: npm audit --audit-level=high
 

@@ -16,7 +16,8 @@ const result = buildSync({
     contents: `export { CartProvider, useCart } from './src/state/CartContext';
       export { AuthProvider, useAuth } from './src/state/AuthContext';
       export { api, setApiToken } from './src/lib/api';
-      export { default as App } from './src/App';`,
+      export { default as App } from './src/App';
+      export { checkoutIdempotencyKey } from './src/lib/checkoutAttempt';`,
     resolveDir: clientRoot,
     loader: 'tsx',
   },
@@ -441,4 +442,74 @@ test('null restored identity is invalid data, not a retryable transport failure'
   assert.equal(auth.user, null);
   assert.equal(auth.sessionError, '');
   assert.equal(storage.values.has('shopflow_token'), false);
+});
+
+function typeInto(selector, value) {
+  const input = document.querySelector(selector);
+  const prototype = input.tagName === 'TEXTAREA' ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(prototype, 'value').set.call(input, value);
+  input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+}
+
+async function submitCheckout() {
+  await React.act(async () => {
+    document.querySelector('form.checkout-layout').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  });
+}
+
+test('checkout retry after a lost response reuses the Idempotency-Key, a new order gets a new key', async () => {
+  storage.values.set('shopflow_token', oldToken);
+  storage.values.set('shopflow_cart', JSON.stringify([item]));
+  let orderCalls = 0;
+  api.defaults.adapter = async (config) => {
+    requests.push(config);
+    if (config.url === '/auth/me') return response(config, { user });
+    if (config.url === '/orders/my') return response(config, { orders: [] });
+    if (config.url === '/orders' && config.method === 'post') {
+      orderCalls += 1;
+      if (orderCalls === 1) {
+        const error = new Error('timeout of 15000ms exceeded');
+        error.code = 'ECONNABORTED';
+        error.config = config;
+        error.isAxiosError = true;
+        throw error;
+      }
+      return { ...response(config, { order: { id: 41 } }), status: 201 };
+    }
+    return response(config, {});
+  };
+  await mount({ showApp: true });
+  await React.act(async () => {
+    typeInto('#shipping-name', 'Test User');
+    typeInto('#shipping-email', 'user@example.test');
+    typeInto('#shipping-address', 'ul. Testowa 1, 00-001 Warszawa');
+  });
+
+  await submitCheckout();
+  const orderRequests = () => requests.filter((config) => config.url === '/orders');
+  assert.equal(orderRequests().length, 1);
+  assert.match(document.querySelector('[role="alert"]').textContent, /Could not create order/);
+  const firstKey = orderRequests()[0].headers['Idempotency-Key'];
+  assert.match(firstKey, /^[A-Za-z0-9._:-]{8,128}$/);
+  assert.equal(cart.count, 2, 'the cart stays until the server confirms the order');
+  assert.equal(JSON.parse(storage.values.get('shopflow_checkout_attempt')).key, firstKey,
+    'the key survives a reload while the order is unconfirmed');
+
+  await submitCheckout();
+  assert.equal(orderRequests().length, 2);
+  assert.equal(orderRequests()[1].headers['Idempotency-Key'], firstKey);
+  assert.equal(orderRequests()[1].data, orderRequests()[0].data);
+  assert.equal(cart.count, 0);
+  assert.equal(storage.values.has('shopflow_checkout_attempt'), false);
+  assert.match(document.body.textContent, /My orders|Account|orders/i, 'success navigates to the account page');
+
+  // A later, separate purchase must not be mistaken for a retry of the first one.
+  const { checkoutIdempotencyKey } = compiled.exports;
+  assert.equal(typeof checkoutIdempotencyKey, 'function');
+  const payload = { items: [{ productId: 1, quantity: 2 }] };
+  const nextKey = checkoutIdempotencyKey(user.id, payload);
+  assert.notEqual(nextKey, firstKey);
+  assert.equal(checkoutIdempotencyKey(user.id, payload), nextKey);
+  assert.notEqual(checkoutIdempotencyKey(user.id, { items: [{ productId: 1, quantity: 3 }] }), nextKey,
+    'a changed order starts a new attempt');
 });

@@ -71,7 +71,13 @@ model Order {
   shippingEmail   String
   shippingAddress String
   createdAt       DateTime    @default(now())
+  // Idempotent checkout: the client's Idempotency-Key, scoped to one customer,
+  // and a SHA-256 of the normalized request it was first used with.
+  idempotencyKey  String?
+  idempotencyHash String?
   items           OrderItem[]
+
+  @@unique([userId, idempotencyKey])
 }
 
 model OrderItem {

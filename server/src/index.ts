@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import express from 'express';
 import cors from 'cors';
@@ -43,7 +44,7 @@ const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173';
 
 // EC-02: standardowe nagłówki bezpieczeństwa (CSP dla odpowiedzi API, nosniff, HSTS, brak X-Powered-By).
 app.use(helmet());
-app.use(cors({ origin: clientUrl }));
+app.use(cors({ origin: clientUrl, exposedHeaders: ['Idempotent-Replayed'] }));
 app.use(express.json({ limit: '100kb' }));
 
 type RequestUser = { id: number; role: Role; email: string };
@@ -120,8 +121,30 @@ function presentProduct(product: any) {
   return { ...product, price: product.price / 100, category: product.category };
 }
 
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
+
+/** Fingerprint of what the customer asked for; equal requests give equal hashes. */
+function hashOrderRequest(data: {
+  items: { productId: number; quantity: number }[];
+  couponCode?: string;
+  shippingName: string;
+  shippingEmail: string;
+  shippingAddress: string;
+}) {
+  const normalized = {
+    items: data.items.map((item) => [item.productId, item.quantity]),
+    couponCode: data.couponCode?.trim().toUpperCase() || null,
+    shippingName: data.shippingName,
+    shippingEmail: data.shippingEmail,
+    shippingAddress: data.shippingAddress,
+  };
+  return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+}
+
 function presentOrder(order: any) {
-  return { ...order, subtotal: order.subtotal / 100, discount: order.discount / 100,
+  // Internal idempotency fields stay on the server.
+  const { idempotencyKey: _key, idempotencyHash: _hash, ...publicOrder } = order;
+  return { ...publicOrder, subtotal: order.subtotal / 100, discount: order.discount / 100,
     total: order.total / 100, items: order.items?.map((item: any) => ({ ...item,
       unitPrice: item.unitPrice / 100, total: item.total / 100 })) };
 }
@@ -242,6 +265,37 @@ app.post('/api/orders', auth, asyncHandler(async (req, res) => {
     return res.status(400).json({ message: 'Invalid order payload' });
   }
 
+  // Idempotent checkout. A client that lost the response (timeout, dropped
+  // connection, double click) repeats the request with the same key and gets
+  // the order that already exists instead of a second order and a second stock
+  // reservation. The key is unique per customer, never globally, so one
+  // customer's key can neither reveal nor block another customer's order.
+  const idempotencyKey = req.get('Idempotency-Key');
+  if (idempotencyKey !== undefined && !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+    return res.status(400).json({ message: 'Invalid Idempotency-Key header (8-128 characters: letters, digits, ".", "_", ":" or "-")' });
+  }
+  const userId = req.user!.id;
+  const requestHash = idempotencyKey === undefined ? undefined : hashOrderRequest(parsed.data);
+
+  /** Answers with the order already stored under this key, if there is one. */
+  const replayExisting = async (): Promise<boolean> => {
+    if (idempotencyKey === undefined) return false;
+    const existing = await prisma.order.findUnique({
+      where: { userId_idempotencyKey: { userId, idempotencyKey } },
+      include: { items: true },
+    });
+    if (!existing) return false;
+    if (existing.idempotencyHash !== requestHash) {
+      res.status(422).json({ message: 'This Idempotency-Key was already used with a different order. Start a new checkout to place a different order.' });
+      return true;
+    }
+    res.setHeader('Idempotent-Replayed', 'true');
+    res.status(201).json({ order: presentOrder(existing) });
+    return true;
+  };
+
+  if (await replayExisting()) return;
+
   const productIds = parsed.data.items.map((item) => item.productId);
   const products = await prisma.product.findMany({ where: { id: { in: productIds } } });
   if (products.length !== parsed.data.items.length) {
@@ -267,6 +321,8 @@ app.post('/api/orders', auth, asyncHandler(async (req, res) => {
     }));
 
   if (insufficient.length > 0) {
+    // A concurrent request with the same key may have just taken that stock.
+    if (await replayExisting()) return;
     return res.status(400).json({
       message: 'One or more products do not have enough stock',
       items: insufficient,
@@ -309,7 +365,7 @@ app.post('/api/orders', auth, asyncHandler(async (req, res) => {
     const order = await prisma.$transaction(async (tx) => {
       const createdOrder = await tx.order.create({
         data: {
-          userId: req.user!.id,
+          userId,
           status: "DEMO_SIMULATED",
           subtotal,
           discount,
@@ -318,6 +374,8 @@ app.post('/api/orders', auth, asyncHandler(async (req, res) => {
           shippingName: parsed.data.shippingName,
           shippingEmail: parsed.data.shippingEmail,
           shippingAddress: parsed.data.shippingAddress,
+          idempotencyKey,
+          idempotencyHash: requestHash,
           items: { create: orderItemsInput },
         },
         include: { items: true },
@@ -336,6 +394,13 @@ app.post('/api/orders', auth, asyncHandler(async (req, res) => {
 
     res.status(201).json({ order: presentOrder(order) });
   } catch (error) {
+    // The order row and the stock reservation commit together or not at all,
+    // so a failed attempt leaves no key behind and can be retried. A unique
+    // violation on (userId, idempotencyKey) means a concurrent request with the
+    // same key committed first: answer with its order.
+    const duplicateKey = idempotencyKey !== undefined &&
+      error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
+    if ((duplicateKey || error instanceof StockConflict) && await replayExisting()) return;
     if (error instanceof StockConflict) {
       return res.status(409).json({ message: 'Stock changed. Please review your cart and try again.' });
     }

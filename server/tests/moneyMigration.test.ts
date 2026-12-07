@@ -47,6 +47,8 @@ it('migrates a populated historical database without losing its orders, relation
     expect(after.product).toMatchObject({ price: 1999, stock: 10, categoryId: 7 });
     expect(after.coupons).toMatchObject([{ value: 250, minTotal: 1000 }, { value: 1000, minTotal: 1000 }]);
     expect(after.order).toMatchObject({ userId: 5, status: 'DEMO_SIMULATED', subtotal: 3998, discount: 250, total: 3748 });
+    // Historical orders predate idempotent checkout and keep no key.
+    expect(after.order).toMatchObject({ idempotencyKey: null, idempotencyHash: null });
     expect(after.order.items).toMatchObject([{ id: 123, productId: 17, quantity: 2, unitPrice: 1999, total: 3998 }]);
     command('migrate', 'deploy');
     expect(await snapshot()).toEqual(after);
