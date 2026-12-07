@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
+import { checkoutIdempotencyKey, finishCheckoutAttempt } from '../lib/checkoutAttempt';
 import { useAuth } from '../state/AuthContext';
 import { useCart } from '../state/CartContext';
 
@@ -51,13 +52,19 @@ export function CartPage() {
     setLoading(true);
     setError('');
     try {
-      await api.post('/orders', {
+      const order = {
         items: items.map((item) => ({ productId: item.product.id, quantity: item.quantity })),
         couponCode: coupon?.code === couponCode.trim().toUpperCase() ? coupon.code : undefined,
         shippingName,
         shippingEmail,
         shippingAddress,
+      };
+      // Retrying the same order reuses its key, so a lost response cannot
+      // create a second order or reserve the stock twice.
+      await api.post('/orders', order, {
+        headers: { 'Idempotency-Key': checkoutIdempotencyKey(user.id, order) },
       });
+      finishCheckoutAttempt();
       clear();
       navigate('/account');
     } catch (err: any) {

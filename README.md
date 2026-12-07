@@ -55,6 +55,7 @@ Open `http://localhost:5173`. Register a customer, add Auralux Pro Headphones to
 - Searches, filters and sorts the seeded catalog
 - Validates coupons and shipping fields
 - Reserves stock atomically inside the order transaction
+- Makes checkout idempotent: a retried order with the same `Idempotency-Key` returns the existing order instead of creating a second one
 - Saves order totals and item prices in integer grosz
 - Keeps cart data in a versioned, validated local-storage format; also reads historical arrays without writing on mount
 - Displays all orders as `DEMO_SIMULATED`; the checkout does not charge money or arrange delivery
@@ -64,6 +65,18 @@ The API returns prices as PLN decimal values for the UI, but stores them as inte
 Orders are limited to a subtotal of 21,474,836.47 PLN before discounts; larger requests return a validation error without reserving stock. Each line is limited to 10,000 units and product prices to 1,000,000 PLN.
 
 Before applying migrations to an existing database, make a copy. Never use `prisma migrate reset` on a database with records you need. The tests create their own temporary SQLite databases. They cover fresh installation and a populated historical schema, preserving records and relations while converting money, then applying migrations again without changes. An existing database created by `db push` requires schema comparison and deliberate Prisma baselining; do not mark an unknown schema as already migrated.
+
+## Idempotent checkout
+
+`POST /api/orders` accepts an `Idempotency-Key` header (8-128 characters: letters, digits, `.`, `_`, `:`, `-`). The cart page generates one key per checkout attempt and keeps it, also across a reload, until the server confirms the order; any change to the cart, coupon or shipping data starts a new attempt.
+
+- A retry after a lost response, a double click, or two simultaneous requests with the same key return the same order number (`201`, with `Idempotent-Replayed: true` on replays). Stock is reserved once.
+- Keys are scoped to the signed-in customer: the same key from another customer creates that customer's own order and never reveals someone else's.
+- Reusing a key with a different order body returns `422` and creates nothing.
+- The order row, its key and the stock reservation commit in one database transaction. A failed attempt (for example, stock taken by someone else) leaves no order and no used key, so the same key can be retried.
+- Requests without the header keep the previous behavior, so older API clients still work, but they are not protected against duplicates.
+
+The `202612070001_idempotent_checkout` migration adds two nullable columns to `Order`; existing orders keep `NULL` and are unaffected.
 
 ## Browser storage and sessions
 
@@ -88,7 +101,7 @@ npm run build
 npm audit --audit-level=low
 ```
 
-The backend has 58 tests for authentication, roles, request parsing, limits, coupons, integer money, concurrency and populated-database migration. The 41 frontend tests use real React providers and Axios with controlled storage/HTTP adapters; they are component tests, not a substitute for API integration. Three sandboxed Chromium scenarios exercise the real API and temporary SQLite: checkout/order reload/accessibility, corrupt-cart preservation and legacy migration, and session-network recovery plus failed persistent logout. They refresh screenshots under `docs/screenshots/`:
+The backend has 73 tests for authentication, roles, request parsing, limits, coupons, integer money, concurrency, idempotent checkout and populated-database migration. The 42 frontend tests use real React providers and Axios with controlled storage/HTTP adapters; they are component tests, not a substitute for API integration. Three sandboxed Chromium scenarios exercise the real API and temporary SQLite: checkout/order reload/accessibility, corrupt-cart preservation and legacy migration, and session-network recovery plus failed persistent logout. They refresh screenshots under `docs/screenshots/`:
 
 ```bash
 cd client
