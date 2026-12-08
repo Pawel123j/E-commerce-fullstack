@@ -120,4 +120,4 @@ This is a portfolio demo, not a live store. It has no payment processor, shippin
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+All rights reserved. © 2026 Paweł Jankowicz. No use, copying, modification or distribution without written permission. See [LICENSE](LICENSE).
