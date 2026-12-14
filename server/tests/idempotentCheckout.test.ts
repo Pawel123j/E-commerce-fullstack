@@ -255,3 +255,49 @@ describe('idempotentny checkout', () => {
     expect(retry.body.order.id).toBe(first.body.order.id);
   });
 });
+
+describe('order access boundaries', () => {
+  it('keeps order history private and rejects customer edits to another order', async () => {
+    const product = await freshProduct(5);
+    const created = await checkout(alice, 'order-access-0001', {
+      items: [{ productId: product.id, quantity: 1 }], ...SHIPPING,
+    });
+    expect(created.status).toBe(201);
+    const id = created.body.order.id;
+    const readStored = () => prisma.order.findUniqueOrThrow({ where: { id }, include: { items: true } });
+    const original = await readStored();
+    const ownerHistory = await request(app).get('/api/orders/my').set('Authorization', `Bearer ${alice}`).expect(200);
+    expect(ownerHistory.body.orders).toContainEqual(expect.objectContaining({ id }));
+
+    await request(app).get('/api/orders/my').expect(401);
+    const otherHistory = await request(app).get('/api/orders/my')
+      .query({ userId: original.userId }).set('Authorization', `Bearer ${bob}`).expect(200);
+    expect(otherHistory.body.orders).not.toContainEqual(expect.objectContaining({ id }));
+    await request(app).get('/api/admin/orders').set('Authorization', `Bearer ${bob}`).expect(403);
+
+    const edit = await request(app).patch(`/api/orders/${id}`)
+      .set('Authorization', `Bearer ${bob}`).send({ shippingName: 'Other customer' });
+    expect([403, 404, 405]).toContain(edit.status);
+    expect(await readStored()).toEqual(original);
+    expect(await stockOf(product.id)).toBe(4);
+  });
+
+  it('derives the owner and price from the session and product catalog', async () => {
+    const product = await freshProduct(3);
+    const otherCustomer = await prisma.user.findUniqueOrThrow({ where: { email: 'alice@shopflow.test' } });
+    const customer = await prisma.user.findUniqueOrThrow({ where: { email: 'bob@shopflow.test' } });
+    const result = await checkout(bob, 'order-access-0002', {
+      userId: otherCustomer.id, total: 1, discount: 100,
+      items: [{ productId: product.id, quantity: 2, unitPrice: 1 }], ...SHIPPING,
+    });
+    expect(result.status).toBe(201);
+    const stored = await prisma.order.findUniqueOrThrow({
+      where: { id: result.body.order.id }, include: { items: true },
+    });
+    expect(stored.userId).toBe(customer.id);
+    expect(stored.items).toHaveLength(1);
+    expect(stored.items[0].unitPrice).toBe(product.price);
+    expect(stored.total).toBe(2 * product.price);
+    expect(await stockOf(product.id)).toBe(1);
+  });
+});
