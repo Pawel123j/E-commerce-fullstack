@@ -8,6 +8,8 @@ type CartContextValue = {
   removeItem: (productId: number) => void;
   updateQuantity: (productId: number, quantity: number) => void;
   clear: () => void;
+  /** Replaces stored product snapshots with current catalog data; clamps or drops lines that lost stock. */
+  syncProducts: (products: Product[]) => void;
   count: number;
   subtotal: number;
   persistenceWarning: string | null;
@@ -75,6 +77,19 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     },
     clear() {
       changeItems(() => []);
+    },
+    syncProducts(products) {
+      changeItems((prev) => {
+        let changed = false;
+        const next = prev.flatMap((item) => {
+          const fresh = products.find((product) => product.id === item.product.id);
+          if (!fresh || !validProduct(fresh)) return [item];
+          changed = true;
+          const quantity = Math.min(item.quantity, fresh.stock, 10000);
+          return quantity > 0 ? [{ product: fresh, quantity }] : [];
+        });
+        return changed ? next : prev;
+      });
     },
     count: items.reduce((sum, item) => sum + item.quantity, 0),
     subtotal: items.reduce((sum, item) => sum + Math.round(item.product.price * 100) * item.quantity, 0) / 100,

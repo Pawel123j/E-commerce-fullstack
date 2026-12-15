@@ -6,10 +6,28 @@ import type { Order } from '../types';
 export function AccountPage() {
   const { user } = useAuth();
   const [orders, setOrders] = useState<Order[]>([]);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    api.get('/orders/my').then((res) => setOrders(res.data.orders));
-  }, []);
+    let active = true;
+    setStatus('loading');
+    api.get('/orders/my')
+      .then((res) => {
+        if (!active) return;
+        if (!Array.isArray(res.data?.orders)) {
+          setStatus('error');
+          return;
+        }
+        setOrders(res.data.orders);
+        setStatus('ready');
+      })
+      .catch(() => {
+        // Never show "No orders yet" when the history simply could not be loaded.
+        if (active) setStatus('error');
+      });
+    return () => { active = false; };
+  }, [attempt]);
 
   return (
     <section className="section container">
@@ -28,7 +46,9 @@ export function AccountPage() {
         </div>
         <div className="card">
           <h3>Orders</h3>
-          <p className="muted compact-top">You have {orders.length} order(s).</p>
+          <p className="muted compact-top">
+            {status === 'ready' ? `You have ${orders.length} order(s).` : status === 'loading' ? 'Loading orders...' : 'Order history is unavailable.'}
+          </p>
         </div>
       </div>
 
@@ -50,13 +70,25 @@ export function AccountPage() {
                 </div>
               ))}
             </div>
+            {order.discount > 0 ? (
+              <div className="summary-row top-gap-small">
+                <span>Discount{order.couponCode ? ` (${order.couponCode})` : ''}</span>
+                <strong>-{order.discount.toFixed(2)} zł</strong>
+              </div>
+            ) : null}
             <div className="summary-row total top-gap-small">
               <span>Total</span>
               <strong>{order.total.toFixed(2)} zł</strong>
             </div>
           </div>
         ))}
-        {orders.length === 0 ? <div className="card">No orders yet.</div> : null}
+        {status === 'error' ? (
+          <div className="card" role="alert">
+            <p>Your order history could not be loaded. Your orders are still saved.</p>
+            <button className="button secondary" type="button" onClick={() => setAttempt((value) => value + 1)}>Retry loading orders</button>
+          </div>
+        ) : null}
+        {status === 'ready' && orders.length === 0 ? <div className="card">No orders yet.</div> : null}
       </div>
     </section>
   );

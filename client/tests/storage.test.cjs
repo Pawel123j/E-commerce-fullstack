@@ -4,10 +4,19 @@ const assert = require('node:assert/strict');
 const { beforeEach, afterEach, test } = require('node:test');
 const { createRequire } = require('node:module');
 const path = require('node:path');
+const { JSDOM } = require('jsdom');
+// react-dom checks for a DOM once, when it is first loaded. Without one it
+// treats the 'input' event as unsupported, so typed values never reached
+// component state. Each test still gets its own fresh JSDOM in beforeEach.
+{
+  const bootstrap = new JSDOM('<!doctype html><html><body></body></html>');
+  for (const key of ['window', 'document', 'navigator']) {
+    Object.defineProperty(globalThis, key, { value: bootstrap.window[key], configurable: true });
+  }
+}
 const React = require('react');
 const { createRoot } = require('react-dom/client');
 const { MemoryRouter } = require('react-router-dom');
-const { JSDOM } = require('jsdom');
 const viteRequire = createRequire(require.resolve('vite/package.json'));
 const { buildSync } = viteRequire('esbuild');
 const clientRoot = path.resolve(__dirname, '..');
@@ -91,7 +100,7 @@ afterEach(async () => {
   setApiToken(null);
 });
 
-async function mount({ showApp = false, withAuth = true } = {}) {
+async function mount({ showApp = false, withAuth = true, path = '/cart' } = {}) {
   const element = document.createElement('div');
   document.body.appendChild(element);
   const root = createRoot(element);
@@ -103,7 +112,7 @@ async function mount({ showApp = false, withAuth = true } = {}) {
   }
   let tree = React.createElement(CartProvider, null, React.createElement(Probe));
   if (withAuth) tree = React.createElement(AuthProvider, null, tree);
-  tree = React.createElement(MemoryRouter, { initialEntries: ['/cart'] }, tree);
+  tree = React.createElement(MemoryRouter, { initialEntries: [path] }, tree);
   await React.act(async () => {
     root.render(React.createElement(React.StrictMode, null, tree));
   });
@@ -512,4 +521,183 @@ test('checkout retry after a lost response reuses the Idempotency-Key, a new ord
   assert.equal(checkoutIdempotencyKey(user.id, payload), nextKey);
   assert.notEqual(checkoutIdempotencyKey(user.id, { items: [{ productId: 1, quantity: 3 }] }), nextKey,
     'a changed order starts a new attempt');
+});
+
+// --- checkout errors and order history ------------------------------------
+
+function apiError(config, status, data) {
+  const error = new Error(`Request failed with status code ${status}`);
+  error.config = config;
+  error.isAxiosError = true;
+  error.response = { ...response(config, data), status };
+  return error;
+}
+
+async function fillShipping() {
+  await React.act(async () => {
+    typeInto('#shipping-name', 'Test User');
+    typeInto('#shipping-email', 'user@example.test');
+    typeInto('#shipping-address', 'ul. Testowa 1, 00-001 Warszawa');
+  });
+}
+
+const orderPosts = () => requests.filter((config) => config.url === '/orders' && config.method === 'post');
+
+test('changed price: cart takes the current price, shows it, and the next attempt sends the new total', async () => {
+  storage.values.set('shopflow_token', oldToken);
+  storage.values.set('shopflow_cart', JSON.stringify([item]));
+  const repriced = { ...product, price: 15 };
+  api.defaults.adapter = async (config) => {
+    requests.push(config);
+    if (config.url === '/auth/me') return response(config, { user });
+    if (config.url === '/products') return response(config, { products: [repriced] });
+    if (config.url === '/orders' && config.method === 'post') {
+      const body = JSON.parse(config.data);
+      if (body.expectedTotal !== 30) {
+        throw apiError(config, 409, { code: 'PRICE_CHANGED', message: 'Prices changed since the cart was loaded.', total: 30 });
+      }
+      return { ...response(config, { order: { id: 7 } }), status: 201 };
+    }
+    return response(config, { orders: [] });
+  };
+  await mount({ showApp: true });
+  await fillShipping();
+
+  await submitCheckout();
+  assert.equal(JSON.parse(orderPosts()[0].data).expectedTotal, 25);
+  assert.match(document.querySelector('[role="alert"]').textContent, /Prices changed.*current prices and stock/);
+  assert.equal(cart.subtotal, 30);
+  assert.match(document.body.textContent, /15\.00 zł each/);
+  assert.equal(JSON.parse(storage.values.get('shopflow_cart')).items[0].product.price, 15);
+
+  await submitCheckout();
+  assert.equal(orderPosts().length, 2);
+  assert.equal(JSON.parse(orderPosts()[1].data).expectedTotal, 30);
+  assert.notEqual(orderPosts()[1].headers['Idempotency-Key'], orderPosts()[0].headers['Idempotency-Key'],
+    'a changed total is a new checkout attempt');
+  assert.equal(cart.count, 0);
+});
+
+test('stock shortage names the product, keeps the cart and clamps it to what is left', async () => {
+  storage.values.set('shopflow_token', oldToken);
+  storage.values.set('shopflow_cart', JSON.stringify([{ product, quantity: 3 }]));
+  api.defaults.adapter = async (config) => {
+    requests.push(config);
+    if (config.url === '/auth/me') return response(config, { user });
+    if (config.url === '/products') return response(config, { products: [{ ...product, stock: 1 }] });
+    if (config.url === '/orders' && config.method === 'post') {
+      throw apiError(config, 400, { code: 'INSUFFICIENT_STOCK', message: 'One or more products do not have enough stock',
+        items: [{ productId: 1, name: 'Example', requested: 3, available: 1 }] });
+    }
+    return response(config, {});
+  };
+  await mount({ showApp: true });
+  await fillShipping();
+  await submitCheckout();
+
+  assert.match(document.querySelector('[role="alert"]').textContent, /Example: you asked for 3, only 1 left/);
+  assert.equal(cart.count, 1);
+  assert.equal(document.querySelector('[aria-label="Quantity for Example"]').value, '1');
+  assert.equal(storage.values.has('shopflow_checkout_attempt'), true, 'no order was confirmed');
+});
+
+test('sold-out product is removed from the cart after a stock conflict', async () => {
+  storage.values.set('shopflow_token', oldToken);
+  storage.values.set('shopflow_cart', JSON.stringify([item]));
+  api.defaults.adapter = async (config) => {
+    requests.push(config);
+    if (config.url === '/auth/me') return response(config, { user });
+    if (config.url === '/products') return response(config, { products: [{ ...product, stock: 0 }] });
+    if (config.url === '/orders') throw apiError(config, 409, { code: 'STOCK_CHANGED', message: 'Stock changed. Please review your cart and try again.' });
+    return response(config, {});
+  };
+  await mount({ showApp: true });
+  await fillShipping();
+  await submitCheckout();
+  assert.match(document.querySelector('[role="alert"]').textContent, /Stock changed/);
+  assert.equal(cart.count, 0);
+  assert.match(document.body.textContent, /Cart is empty/);
+});
+
+test('a coupon the server no longer accepts is cleared, and a coupon below its minimum is not sent', async () => {
+  storage.values.set('shopflow_token', oldToken);
+  storage.values.set('shopflow_cart', JSON.stringify([item]));
+  let couponMinimum = 0;
+  api.defaults.adapter = async (config) => {
+    requests.push(config);
+    if (config.url === '/auth/me') return response(config, { user });
+    if (config.url.startsWith('/coupons/')) {
+      return response(config, { coupon: { code: 'SAVE5', type: 'FIXED', value: 5, minTotal: couponMinimum, active: true } });
+    }
+    if (config.url === '/orders') {
+      if (JSON.parse(config.data).couponCode) throw apiError(config, 409, { code: 'COUPON_NOT_APPLICABLE', message: 'This coupon is no longer available.' });
+      return { ...response(config, { order: { id: 8 } }), status: 201 };
+    }
+    return response(config, {});
+  };
+  await mount({ showApp: true });
+  await fillShipping();
+  const checkCoupon = async () => {
+    await React.act(async () => { typeInto('[aria-label="Coupon code"]', 'save5'); });
+    await React.act(async () => { [...document.querySelectorAll('button')].find((b) => b.textContent === 'Check').click(); });
+  };
+  await checkCoupon();
+  assert.match(document.body.textContent, /SAVE5: 5 zł off/);
+  assert.match(document.body.textContent, /Total20\.00 zł/);
+
+  await submitCheckout();
+  assert.equal(JSON.parse(orderPosts()[0].data).couponCode, 'SAVE5');
+  assert.match(document.querySelector('[role="alert"]').textContent, /no longer available/);
+  assert.doesNotMatch(document.body.textContent, /SAVE5: 5 zł off/);
+  assert.match(document.body.textContent, /Total25\.00 zł/, 'the summary no longer shows the discount');
+  assert.equal(cart.count, 2);
+
+  couponMinimum = 100;
+  await checkCoupon();
+  assert.match(document.body.textContent, /Minimum subtotal: 100\.00 zł/);
+  await submitCheckout();
+  assert.equal(JSON.parse(orderPosts()[1].data).couponCode, undefined);
+  assert.equal(JSON.parse(orderPosts()[1].data).expectedTotal, 25);
+  assert.equal(cart.count, 0);
+});
+
+test('order history failure is not shown as "no orders" and the retry loads the saved order', async () => {
+  storage.values.set('shopflow_token', oldToken);
+  let historyAvailable = false;
+  api.defaults.adapter = async (config) => {
+    requests.push(config);
+    if (config.url === '/auth/me') return response(config, { user });
+    if (config.url === '/orders/my') {
+      if (!historyAvailable) throw apiError(config, 500, { message: 'Internal server error' });
+      return response(config, { orders: [{ id: 3, status: 'DEMO_SIMULATED', subtotal: 25, discount: 2.5, total: 22.5,
+        couponCode: 'WELCOME10', shippingName: 'Test User', shippingEmail: 'user@example.test', shippingAddress: 'ul. Testowa 1',
+        createdAt: '2026-12-14T10:00:00.000Z', items: [{ id: 1, productName: 'Example', unitPrice: 12.5, quantity: 2, total: 25 }] }] });
+    }
+    return response(config, {});
+  };
+  await mount({ showApp: true, path: '/account' });
+  assert.match(document.querySelector('[role="alert"]').textContent, /could not be loaded/);
+  assert.doesNotMatch(document.body.textContent, /No orders yet/);
+  assert.match(document.body.textContent, /Order history is unavailable/);
+
+  historyAvailable = true;
+  await React.act(async () => {
+    [...document.querySelectorAll('button')].find((b) => b.textContent === 'Retry loading orders').click();
+  });
+  assert.match(document.body.textContent, /Order #3/);
+  assert.match(document.body.textContent, /Discount \(WELCOME10\)-2\.50 zł/);
+  assert.match(document.body.textContent, /You have 1 order\(s\)/);
+  assert.equal(document.querySelector('[role="alert"]'), null);
+});
+
+test('unknown product link shows "does not exist" instead of loading forever', async () => {
+  api.defaults.adapter = async (config) => {
+    requests.push(config);
+    if (config.url === '/auth/me') return response(config, { user });
+    if (config.url.startsWith('/products/')) throw apiError(config, 404, { message: 'Product not found' });
+    return response(config, {});
+  };
+  await mount({ showApp: true, path: '/products/no-such-item' });
+  assert.match(document.querySelector('[role="alert"]').textContent, /does not exist/);
+  assert.doesNotMatch(document.body.textContent, /Loading product/);
 });

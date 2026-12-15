@@ -5,10 +5,29 @@ import { checkoutIdempotencyKey, finishCheckoutAttempt } from '../lib/checkoutAt
 import { useAuth } from '../state/AuthContext';
 import { useCart } from '../state/CartContext';
 
+import type { Product } from '../types';
+
+type StockShortage = { productId: number; name: string; requested: number; available: number };
+
+/** Turns a rejected checkout into a message that says what to change. */
+export function checkoutErrorMessage(data: any): string {
+  const message = typeof data?.message === 'string' ? data.message : 'Could not create order';
+  if (data?.code === 'INSUFFICIENT_STOCK' && Array.isArray(data.items)) {
+    const lines = (data.items as StockShortage[]).map((item) =>
+      item.available > 0
+        ? `${item.name}: you asked for ${item.requested}, only ${item.available} left`
+        : `${item.name}: sold out`);
+    return `Not enough stock. ${lines.join('; ')}.`;
+  }
+  return message;
+}
+
+const CART_REFRESH_CODES = new Set(['INSUFFICIENT_STOCK', 'STOCK_CHANGED', 'PRICE_CHANGED']);
+
 type Coupon = { code: string; type: 'PERCENT' | 'FIXED'; value: number; minTotal: number; active: boolean };
 
 export function CartPage() {
-  const { items, removeItem, updateQuantity, subtotal, clear } = useCart();
+  const { items, removeItem, updateQuantity, subtotal, clear, syncProducts } = useCart();
   const { user } = useAuth();
   const navigate = useNavigate();
   const [couponCode, setCouponCode] = useState('WELCOME10');
@@ -54,10 +73,13 @@ export function CartPage() {
     try {
       const order = {
         items: items.map((item) => ({ productId: item.product.id, quantity: item.quantity })),
-        couponCode: coupon?.code === couponCode.trim().toUpperCase() ? coupon.code : undefined,
+        // A checked coupon below its minimum is not sent: the summary shows no discount for it.
+        couponCode: coupon?.code === couponCode.trim().toUpperCase() && subtotal >= coupon.minTotal ? coupon.code : undefined,
         shippingName,
         shippingEmail,
         shippingAddress,
+        // The server refuses the order if its total differs from what is shown here.
+        expectedTotal: total,
       };
       // Retrying the same order reuses its key, so a lost response cannot
       // create a second order or reserve the stock twice.
@@ -68,7 +90,22 @@ export function CartPage() {
       clear();
       navigate('/account');
     } catch (err: any) {
-      setError(err?.response?.data?.message || 'Could not create order');
+      const data = err?.response?.data;
+      let message = checkoutErrorMessage(data);
+      if (data?.code === 'COUPON_NOT_APPLICABLE') {
+        setCoupon(null);
+        setCouponInfo('');
+      }
+      if (CART_REFRESH_CODES.has(data?.code)) {
+        try {
+          const { data: catalog } = await api.get('/products');
+          syncProducts(catalog.products as Product[]);
+          message += ' Your cart now shows current prices and stock. Review it and place the order again.';
+        } catch {
+          message += ' Reload the cart to see current prices and stock.';
+        }
+      }
+      setError(message);
     } finally {
       setLoading(false);
     }
