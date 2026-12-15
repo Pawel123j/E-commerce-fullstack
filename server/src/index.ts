@@ -259,10 +259,18 @@ app.post('/api/orders', auth, asyncHandler(async (req, res) => {
     shippingName: z.string().min(2),
     shippingEmail: z.string().email(),
     shippingAddress: z.string().min(5),
+    // The total the customer saw, in PLN. Optional for older clients; when it
+    // is sent and no longer matches the catalog, nothing is reserved.
+    expectedTotal: z.number().nonnegative().finite().optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ message: 'Invalid order payload' });
+  }
+  // One line per product. Two lines for the same product used to fail with a
+  // misleading "products are missing" message.
+  if (new Set(parsed.data.items.map((item) => item.productId)).size !== parsed.data.items.length) {
+    return res.status(400).json({ code: 'DUPLICATE_PRODUCT', message: 'Each product can appear only once in an order. Combine the quantities into one line.' });
   }
 
   // Idempotent checkout. A client that lost the response (timeout, dropped
@@ -324,6 +332,7 @@ app.post('/api/orders', auth, asyncHandler(async (req, res) => {
     // A concurrent request with the same key may have just taken that stock.
     if (await replayExisting()) return;
     return res.status(400).json({
+      code: 'INSUFFICIENT_STOCK',
       message: 'One or more products do not have enough stock',
       items: insufficient,
     });
@@ -350,16 +359,35 @@ app.post('/api/orders', auth, asyncHandler(async (req, res) => {
 
   let discount = 0;
   let couponCode: string | undefined;
-  if (parsed.data.couponCode) {
-    const coupon = await prisma.coupon.findUnique({ where: { code: parsed.data.couponCode.toUpperCase() } });
-    if (coupon && coupon.active && subtotal >= coupon.minTotal) {
-      couponCode = coupon.code;
-      discount = coupon.type === CouponType.PERCENT ? Math.floor((subtotal * coupon.value + 5000) / 10000) : coupon.value;
+  const requestedCoupon = parsed.data.couponCode?.trim().toUpperCase();
+  if (requestedCoupon) {
+    const coupon = await prisma.coupon.findUnique({ where: { code: requestedCoupon } });
+    // A coupon the customer asked for is never dropped silently: that would
+    // charge more than the cart showed. The client checks the code first, so
+    // this only happens when the coupon changed or the cart fell below its
+    // minimum in the meantime.
+    if (!coupon || !coupon.active) {
+      return res.status(409).json({ code: 'COUPON_NOT_APPLICABLE', message: 'This coupon is no longer available. Remove it or check another code.' });
     }
+    if (subtotal < coupon.minTotal) {
+      return res.status(409).json({ code: 'COUPON_NOT_APPLICABLE',
+        message: `This coupon needs a subtotal of at least ${(coupon.minTotal / 100).toFixed(2)} zł.` });
+    }
+    couponCode = coupon.code;
+    discount = coupon.type === CouponType.PERCENT ? Math.floor((subtotal * coupon.value + 5000) / 10000) : coupon.value;
   }
 
   discount = Math.min(subtotal, discount);
   const total = subtotal - discount;
+
+  if (parsed.data.expectedTotal !== undefined && Math.round(parsed.data.expectedTotal * 100) !== total) {
+    return res.status(409).json({
+      code: 'PRICE_CHANGED',
+      message: 'Prices changed since the cart was loaded. Review the updated total and place the order again.',
+      total: total / 100,
+      items: orderItemsInput.map((item) => ({ productId: item.productId, name: item.productName, price: item.unitPrice / 100 })),
+    });
+  }
 
   try {
     const order = await prisma.$transaction(async (tx) => {
@@ -402,7 +430,7 @@ app.post('/api/orders', auth, asyncHandler(async (req, res) => {
       error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
     if ((duplicateKey || error instanceof StockConflict) && await replayExisting()) return;
     if (error instanceof StockConflict) {
-      return res.status(409).json({ message: 'Stock changed. Please review your cart and try again.' });
+      return res.status(409).json({ code: 'STOCK_CHANGED', message: 'Stock changed. Please review your cart and try again.' });
     }
     throw error;
   }

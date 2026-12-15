@@ -56,6 +56,8 @@ Open `http://localhost:5173`. Register a customer, add Auralux Pro Headphones to
 - Validates coupons and shipping fields
 - Reserves stock atomically inside the order transaction
 - Makes checkout idempotent: a retried order with the same `Idempotency-Key` returns the existing order instead of creating a second one
+- Refuses an order instead of silently changing it: a coupon that stopped applying, a price that changed since the cart was loaded, or missing stock each return a clear error, reserve nothing, and the cart refreshes to current prices and stock
+- Keeps the customer's order history with the prices and discount from the moment of purchase
 - Saves order totals and item prices in integer grosz
 - Keeps cart data in a versioned, validated local-storage format; also reads historical arrays without writing on mount
 - Displays all orders as `DEMO_SIMULATED`; the checkout does not charge money or arrange delivery
@@ -77,6 +79,20 @@ Before applying migrations to an existing database, make a copy. Never use `pris
 - Requests without the header keep the previous behavior, so older API clients still work, but they are not protected against duplicates.
 
 The `202612070001_idempotent_checkout` migration adds two nullable columns to `Order`; existing orders keep `NULL` and are unaffected.
+
+## Checkout errors
+
+`POST /api/orders` either stores the whole order and reserves all of its stock in one transaction, or stores nothing. Every rejection carries a `code` the cart uses to explain what to change:
+
+| Status and `code` | When | What the customer sees |
+| --- | --- | --- |
+| `400 INSUFFICIENT_STOCK` | A line asks for more than is in stock. `items` lists each short line with `requested` and `available`. | "Pulse Smartwatch X: you asked for 3, only 2 left". The cart reloads current stock and lowers the quantity; a sold-out product is removed. |
+| `409 STOCK_CHANGED` | Another order took the stock between the check and the reservation. | The same cart refresh. |
+| `409 PRICE_CHANGED` | The optional `expectedTotal` (PLN, the total shown in the cart) differs from the current catalog total. The response has the current `total` and unit prices. | The cart shows the new prices and total; the next attempt is a new checkout with its own `Idempotency-Key`. |
+| `409 COUPON_NOT_APPLICABLE` | The coupon was deactivated, does not exist, or the subtotal is below its minimum. Before, the server dropped such a coupon silently and charged the full price. | The coupon is cleared from the summary. A coupon checked in the cart but below its minimum is not sent at all, so the order matches the summary. |
+| `400 DUPLICATE_PRODUCT` | The same product appears on two lines. | API clients only; the cart keeps one line per product. |
+
+Clients that do not send `expectedTotal` keep working; they only miss the price-change check. The account page shows an error with **Retry loading orders** when the history cannot be loaded, instead of "No orders yet", and an unknown product link shows "This product does not exist."
 
 ## Browser storage and sessions
 
@@ -101,7 +117,14 @@ npm run build
 npm audit --audit-level=low
 ```
 
-The backend has 73 tests for authentication, roles, request parsing, limits, coupons, integer money, concurrency, idempotent checkout and populated-database migration. The 42 frontend tests use real React providers and Axios with controlled storage/HTTP adapters; they are component tests, not a substitute for API integration. Three sandboxed Chromium scenarios exercise the real API and temporary SQLite: checkout/order reload/accessibility, corrupt-cart preservation and legacy migration, and session-network recovery plus failed persistent logout. They refresh screenshots under `docs/screenshots/`:
+The backend has 87 tests for authentication, roles, request parsing, limits, coupons, integer money, concurrency, idempotent checkout, populated-database migration and the full customer path (`tests/checkoutPath.test.ts`: registration, catalog, coupon, order, history after a new sign-in, plus stock reservation across several lines, duplicate lines, rejected coupons and changed prices, each checked to leave stock and orders untouched). The 48 frontend tests use real React providers and Axios with controlled storage/HTTP adapters; they are component tests, not a substitute for API integration. Four sandboxed Chromium scenarios exercise the real API and temporary SQLite:
+
+1. Registration, catalog, cart, fixed coupon, checkout and the saved order after reload, with accessibility checks.
+2. Corrupt-cart preservation and legacy cart migration.
+3. Session-network recovery plus failed persistent logout.
+4. End-to-end recovery: a customer registers, puts 3 smartwatches in the cart with `WELCOME10`, and while they fill the form the catalog changes (new price, only 2 left). The order is refused with the product named, the cart refreshes to 2 × 400 zł − 10% = 720 zł, the second attempt succeeds, the product page shows **Sold out**, and after logging out and back in the account history still shows the order with its discount.
+
+All test data is synthetic. The browser tests refresh screenshots under `docs/screenshots/`:
 
 ```bash
 cd client
