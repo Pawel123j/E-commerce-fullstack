@@ -24,7 +24,7 @@
     "axe-core": "4.14.1",
     "esbuild": "^0.28.2",
     "jsdom": "31.3.0",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vite": "^8.4.4"
   },
   "engines": {
